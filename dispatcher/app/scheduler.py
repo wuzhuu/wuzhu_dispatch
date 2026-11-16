@@ -9,7 +9,7 @@ import asyncio
 import logging
 
 from .config import settings
-from .database import async_session_factory
+from .database import open_session
 from .services.compute_task_service import release_expired_leases
 from .services.node_service import detect_offline_nodes
 
@@ -26,9 +26,12 @@ async def scheduler_loop():
     )
     while True:
         try:
-            async with async_session_factory() as db:
+            db = await open_session()
+            try:
                 await release_expired_leases(db)
                 await detect_offline_nodes(db)
+            finally:
+                await db.close()
         except Exception:
             logger.exception("Scheduler tick error")
         await asyncio.sleep(settings.scheduler_interval_seconds)

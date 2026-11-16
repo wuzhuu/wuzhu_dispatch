@@ -23,6 +23,14 @@ class Settings(BaseSettings):
     mysql_password: str = ""
     mysql_database: str = "wuzhu_dispatch"
 
+    # ── Regional MySQL preference ───────────────────────────────────
+    # "hk" (wuzhuCloud): HK first, SVRSt standby. "us": SVRSt first, HK standby.
+    # Empty region keeps the single-endpoint behaviour.
+    mysql_region: str = "hk"
+    # Standby endpoint host. Empty disables regional failover entirely.
+    mysql_secondary_host: str = ""
+    mysql_secondary_port: int = 3306
+
     # ── Master secrets ──────────────────────────────────────────────
     dispatch_server_secret: str = "change-me-secret"
     registration_token: str = ""

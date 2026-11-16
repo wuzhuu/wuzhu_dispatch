@@ -26,10 +26,10 @@ CONNECTIVITY_ERRORS = {2002, 2003, 2006, 2013, 2055}
 
 
 def endpoint_of(host: str) -> str:
-    host = (host or "").strip().rstrip(".")
-    if host in HK_HOSTS or host.split(".")[0] in {h.split(".")[0] for h in HK_HOSTS}:
+    host = (host or "").strip().rstrip(".").lower()
+    if host in HK_HOSTS:
         return "hk"
-    if host in US_HOSTS or host.split(".")[0] in {h.split(".")[0] for h in US_HOSTS}:
+    if host in US_HOSTS:
         return "us"
     raise ValueError(f"Unknown physical database endpoint: {host!r}")
 
@@ -66,6 +66,7 @@ def connect():
         host = settings["hosts"].get(endpoint)
         if not host:
             continue
+        conn = None
         try:
             conn = pymysql.connect(
                 host=host,
@@ -79,21 +80,19 @@ def connect():
                 read_timeout=30,
                 write_timeout=30,
             )
-        except pymysql.err.OperationalError as exc:
+            with conn.cursor() as cur:
+                cur.execute("SET SESSION auto_increment_increment=2, auto_increment_offset=%d, time_zone='+08:00'" % PHYSICAL_OFFSET[endpoint])
+            conn.commit()
+        except Exception as exc:
+            if conn is not None: conn.close()
             code = exc.args[0] if exc.args else None
-            if code not in CONNECTIVITY_ERRORS:
+            if not isinstance(exc, pymysql.err.OperationalError) or code not in CONNECTIVITY_ERRORS:
                 raise
             health.observe(endpoint, False)
             last_error = exc
             logger.warning("MySQL endpoint %s unreachable (%s), trying standby", endpoint, code)
             continue
         health.observe(endpoint, True)
-        with conn.cursor() as cur:
-            cur.execute(
-                "SET SESSION auto_increment_increment=2, auto_increment_offset=%d"
-                % PHYSICAL_OFFSET[endpoint]
-            )
-        conn.commit()
         return conn
     raise last_error or RuntimeError("No reachable MySQL endpoint")
 
@@ -105,21 +104,11 @@ def _settings() -> dict:
     hosts: dict[str, str] = {}
     ports: dict[str, int] = {}
     port = int(os.environ.get("MYSQL_PORT", "3306"))
-    try:
-        hosts[endpoint_of(primary)] = primary
-        ports[endpoint_of(primary)] = port
-    except ValueError:
-        logger.warning("MYSQL_HOST is not a known physical endpoint; regional mode off")
-        return {"region": region, "hosts": {}, "ports": {}, "port": port,
-                "user": os.environ.get("MYSQL_USER", "root"),
-                "password": os.environ.get("MYSQL_PASSWORD", ""),
-                "database": os.environ.get("MYSQL_DATABASE", "wuzhu_dispatch")}
+    hosts[endpoint_of(primary)] = primary
+    ports[endpoint_of(primary)] = port
     if standby:
-        try:
-            hosts[endpoint_of(standby)] = standby
-            ports[endpoint_of(standby)] = int(os.environ.get("MYSQL_SECONDARY_PORT", str(port)))
-        except ValueError:
-            logger.warning("MYSQL_SECONDARY_HOST is not a known physical endpoint; no failover")
+        hosts[endpoint_of(standby)] = standby
+        ports[endpoint_of(standby)] = int(os.environ.get("MYSQL_SECONDARY_PORT", str(port)))
     return {
         "region": region,
         "hosts": hosts,

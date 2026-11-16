@@ -18,6 +18,8 @@ existing environment (MYSQL_USER / MYSQL_PASSWORD).
 from __future__ import annotations
 
 import logging
+import errno
+import socket
 import threading
 import time
 
@@ -37,12 +39,10 @@ class UnknownEndpoint(ValueError):
 
 
 def endpoint_of(host: str) -> str:
-    host = (host or "").strip().rstrip(".")
-    aliases = {a.rstrip(".") for a in HK_HOSTS} | {a.split(".")[0] for a in HK_HOSTS}
-    if host.lower() in HK_HOSTS or host in aliases:
+    host = (host or "").strip().rstrip(".").lower()
+    if host in HK_HOSTS:
         return "hk"
-    aliases_us = {a.rstrip(".") for a in US_HOSTS} | {a.split(".")[0] for a in US_HOSTS}
-    if host.lower() in US_HOSTS or host in aliases_us:
+    if host in US_HOSTS:
         return "us"
     raise UnknownEndpoint(f"Unknown physical database endpoint: {host!r}")
 
@@ -60,23 +60,29 @@ def session_init_command(endpoint: str) -> str:
     if endpoint not in PHYSICAL_OFFSET:
         raise UnknownEndpoint(endpoint)
     return (
-        "SET SESSION auto_increment_increment=%d, auto_increment_offset=%d"
+        "SET SESSION auto_increment_increment=%d, auto_increment_offset=%d, time_zone='+08:00'"
         % (AUTO_INCREMENT_INCREMENT, PHYSICAL_OFFSET[endpoint])
     )
 
 
 def _connectivity_error(exc: BaseException) -> bool:
     """Mirror the SQL-manager client's conservative transport-error rule."""
-    try:
-        import pymysql
-    except ImportError:  # pragma: no cover - pymysql is a declared dependency
-        pymysql = None
-    if pymysql is not None and isinstance(exc, pymysql.err.OperationalError):
-        code = exc.args[0] if exc.args else None
-        return code in {2002, 2003, 2006, 2013, 2055}
-    name = type(exc).__name__
-    return name in {"OperationalError", "InterfaceError", "ConnectionRefusedError",
-                    "ConnectionResetError", "TimeoutError", "socket.gaierror"}
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror)):
+            return True
+        if isinstance(exc, OSError) and exc.errno in {
+                errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ECONNREFUSED,
+                errno.ECONNRESET, errno.ETIMEDOUT, errno.EPIPE}:
+            return True
+        args = getattr(exc, 'args', ())
+        code = getattr(exc, 'errno', None)
+        if code is None and args and isinstance(args[0], int): code = args[0]
+        if code is not None:
+            return code in {2002, 2003, 2005, 2006, 2013, 2055}
+        exc = getattr(exc, 'orig', None) or exc.__cause__ or exc.__context__
+    return False
 
 
 class EndpointHealth:

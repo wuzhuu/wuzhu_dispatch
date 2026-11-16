@@ -18,6 +18,7 @@ import logging
 from sqlalchemy import URL, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.pool import NullPool
 
 from . import db_regional
 from .config import settings
@@ -36,7 +37,7 @@ def _build_url(host: str | None = None) -> str | URL:
         username=settings.mysql_user,
         password=settings.mysql_password,
         host=host or settings.mysql_host,
-        port=settings.mysql_port,
+        port=(settings.mysql_secondary_port if host and host == settings.mysql_secondary_host else settings.mysql_port),
         database=settings.mysql_database,
     )
 
@@ -51,18 +52,13 @@ def _regional_hosts() -> dict[str, str]:
         primary_endpoint = db_regional.endpoint_of(configured)
         standby_endpoint = db_regional.endpoint_of(standby)
     except db_regional.UnknownEndpoint:
-        logger.warning(
-            "MYSQL_SECONDARY_HOST is set but the endpoint is not a known physical "
-            "database; regional failover stays disabled"
-        )
-        return {}
+        raise
     if primary_endpoint == standby_endpoint:
-        logger.warning("MYSQL_HOST and MYSQL_SECONDARY_HOST resolve to the same endpoint")
-        return {}
+        raise ValueError("MYSQL_HOST and MYSQL_SECONDARY_HOST resolve to the same endpoint")
     return {primary_endpoint: configured, standby_endpoint: standby}
 
 
-_REGIONAL_HOSTS = _regional_hosts()
+_REGIONAL_HOSTS = {} if settings.database_url else _regional_hosts()
 _REGIONAL = bool(_REGIONAL_HOSTS)
 
 
@@ -79,9 +75,12 @@ def _create_engine(host: str | None, endpoint: str | None, *, pool: bool):
     url = _build_url(host)
     if isinstance(url, str) and "sqlite" in url:
         return create_async_engine(url, echo=False)
-    kwargs: dict = {"echo": False, "connect_args": _asyncmy_connect_args(endpoint)}
+    kwargs: dict = {"echo": False, "connect_args": _asyncmy_connect_args(endpoint),
+                    "pool_pre_ping": True, "pool_recycle": 300}
     if pool:
         kwargs.update(pool_size=10, max_overflow=20)
+    else:
+        kwargs['poolclass'] = NullPool
     return create_async_engine(url, **kwargs)
 
 
@@ -155,6 +154,7 @@ async def open_session():
         session = factory()
         try:
             await session.connection()
+            await session.rollback()  # Return the original no-active-transaction contract.
         except Exception as exc:  # noqa: BLE001 - classified below
             await session.close()
             if not db_regional._connectivity_error(exc):
@@ -179,9 +179,11 @@ async def get_db():
 
 async def init_db():
     """Create tables and apply small additive compatibility migrations."""
-    async with engine.begin() as conn:
+    session = await open_session()
+    try:
+        conn = await session.connection()
         await conn.run_sync(Base.metadata.create_all)
-        if engine.dialect.name == "mysql":
+        if conn.dialect.name == "mysql":
             # Older deployments created `sessions` before the request-fingerprint
             # fields were added to the ORM model. `create_all()` does not alter
             # existing tables, so ensure those nullable columns exist before the
@@ -200,3 +202,6 @@ async def init_db():
                     await conn.execute(text(
                         f"ALTER TABLE sessions ADD COLUMN {column} {definition}"
                     ))
+        await session.commit()
+    finally:
+        await session.close()

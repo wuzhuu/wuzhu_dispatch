@@ -1,19 +1,29 @@
 """Async SQLAlchemy setup — only the dispatcher uses this.
 
 Supports two modes:
-  1. DATABASE_URL env var (preferred) — e.g. sqlite+aiosqlite:///test.db
-  2. mysql_* fields (fallback) — builds a mysql+asyncmy URL
+  1. DATABASE_URL env var (preferred for tests/dev) — e.g. sqlite+aiosqlite:///test.db
+  2. Directory mode (production) — one engine per endpoint listed in
+     ``proxies.db_endpoints``, tried in ``priority`` order.
 
-MySQL connections are regional: HK first with SVRSt as standby for wuzhuCloud
-(`MYSQL_REGION=hk`), reversed for US nodes. Each connection is pinned to one
-endpoint and gets the endpoint's physical auto-increment parity through a
-driver-level `init_command`, so ids stay interleaved (HK odd / US even) without
-touching GLOBAL server variables. Only transport failures move a connection to
-the other endpoint; a transaction that may have committed is never replayed.
+**Why directories instead of two env hosts.** The previous version pinned exactly
+two endpoints from ``MYSQL_HOST`` / ``MYSQL_SECONDARY_HOST`` and their order came
+from ``MYSQL_REGION``. Changing the primary therefore meant editing ``.env`` and
+restarting every service on every host. Now the order comes from the database
+itself, refreshed every 5 minutes by ``db-endpoints-refresh.timer``:
+
+    db_endpoints.priority ASC  ->  connection order
+    priority rank (1-based)    ->  auto_increment_offset for that endpoint
+
+Each connection is pinned to one endpoint and gets its parity through a
+driver-level ``init_command``, so ids stay interleaved (rank 1 odd, rank 2 even)
+without touching GLOBAL server variables. Only transport failures move a
+connection to the next endpoint; a transaction that may have committed is never
+replayed elsewhere.
 """
 from __future__ import annotations
 
 import logging
+import threading
 
 from sqlalchemy import URL, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -26,40 +36,20 @@ from .config import settings
 logger = logging.getLogger(__name__)
 
 
-def _build_url(host: str | None = None) -> str | URL:
-    """Return the database URL to use (`host` overrides the configured one)."""
+def _build_url(host: str | None = None, port: int | None = None) -> str | URL | None:
+    """Return the database URL to use (`host`/`port` override the configured one)."""
     if settings.database_url:
         if host is None:
             return settings.database_url
-        return None  # an explicit DSN is a single endpoint; regional mode is off
+        return None  # an explicit DSN is a single endpoint; directory mode is off
     return URL.create(
         "mysql+asyncmy",
         username=settings.mysql_user,
         password=settings.mysql_password,
         host=host or settings.mysql_host,
-        port=(settings.mysql_secondary_port if host and host == settings.mysql_secondary_host else settings.mysql_port),
+        port=port or settings.mysql_port,
         database=settings.mysql_database,
     )
-
-
-def _regional_hosts() -> dict[str, str]:
-    """Map endpoint name -> host, keeping the configured host's own alias."""
-    configured = (settings.mysql_host or "").strip()
-    standby = (settings.mysql_secondary_host or "").strip()
-    if not standby:
-        return {}
-    try:
-        primary_endpoint = db_regional.endpoint_of(configured)
-        standby_endpoint = db_regional.endpoint_of(standby)
-    except db_regional.UnknownEndpoint:
-        raise
-    if primary_endpoint == standby_endpoint:
-        raise ValueError("MYSQL_HOST and MYSQL_SECONDARY_HOST resolve to the same endpoint")
-    return {primary_endpoint: configured, standby_endpoint: standby}
-
-
-_REGIONAL_HOSTS = {} if settings.database_url else _regional_hosts()
-_REGIONAL = bool(_REGIONAL_HOSTS)
 
 
 def _asyncmy_connect_args(endpoint: str | None) -> dict:
@@ -71,8 +61,11 @@ def _asyncmy_connect_args(endpoint: str | None) -> dict:
     return args
 
 
-def _create_engine(host: str | None, endpoint: str | None, *, pool: bool):
-    url = _build_url(host)
+def _create_engine(host: str | None, port: int | None, endpoint: str | None, *,
+                   pool: bool, pooled_primary: bool = False):
+    url = _build_url(host, port)
+    if url is None:
+        raise RuntimeError("no database URL: an explicit DSN cannot be used with a host override")
     if isinstance(url, str) and "sqlite" in url:
         return create_async_engine(url, echo=False)
     kwargs: dict = {"echo": False, "connect_args": _asyncmy_connect_args(endpoint),
@@ -80,39 +73,67 @@ def _create_engine(host: str | None, endpoint: str | None, *, pool: bool):
     if pool:
         kwargs.update(pool_size=10, max_overflow=20)
     else:
-        kwargs['poolclass'] = NullPool
+        kwargs["poolclass"] = NullPool
     return create_async_engine(url, **kwargs)
 
 
 DATABASE_URL = _build_url()
-
-# SQLite does not support pool_size / max_overflow
 _is_sqlite = isinstance(DATABASE_URL, str) and "sqlite" in DATABASE_URL
+_DIRECTORY_MODE = not settings.database_url and not _is_sqlite
 
-standby_engine = None
-_PRIMARY_ENDPOINT: str | None = None
-_STANDBY_ENDPOINT: str | None = None
+# endpoint name -> (engine, session factory, host, port)
+_ENGINES: dict[str, dict] = {}
+_ENGINE_LOCK = threading.Lock()
+
+
+def _register(row: dict) -> dict:
+    """Create (or reuse) the engine for one directory endpoint."""
+    name = row["name"]
+    key = f"{row['host']}:{row['port']}"
+    entry = _ENGINES.get(name)
+    if entry and entry["key"] == key:
+        return entry
+    if entry:  # host/port changed: retire the old engine
+        engines_to_dispose.append(entry["engine"])
+    engine = _create_engine(row["host"], row["port"], name, pool=False)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    entry = {"key": key, "engine": engine, "factory": factory,
+             "host": row["host"], "port": row["port"]}
+    _ENGINES[name] = entry
+    return entry
+
+
+engines_to_dispose: list = []
+
+
+def _sync_engines() -> None:
+    """Reconcile engines with the current directory (adds new, retires gone)."""
+    with _ENGINE_LOCK:
+        live = {row["name"] for row in db_regional.endpoints()}
+        for stale in [name for name in _ENGINES if name not in live]:
+            engines_to_dispose.append(_ENGINES.pop(stale)["engine"])
+        for row in db_regional.endpoints():
+            _register(row)
+
 
 if _is_sqlite:
     engine = create_async_engine(DATABASE_URL, echo=False)
-elif _REGIONAL:
-    # The named engine carries the region's first endpoint; the standby engine is
-    # used only when a connection attempt fails at the transport level.
-    _order = db_regional.endpoint_order(settings.mysql_region)
-    _PRIMARY_ENDPOINT = _order[0]
-    _STANDBY_ENDPOINT = _order[1]
-    engine = _create_engine(_REGIONAL_HOSTS[_PRIMARY_ENDPOINT], _PRIMARY_ENDPOINT, pool=True)
-    standby_engine = _create_engine(_REGIONAL_HOSTS[_STANDBY_ENDPOINT], _STANDBY_ENDPOINT, pool=False)
+    async_session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    standby_engine = None
+    standby_session_factory = None
+elif _DIRECTORY_MODE:
+    _sync_engines()
+    _first = db_regional.endpoints()[0]["name"]
+    # The default engine carries the highest-priority endpoint.
+    engine = _ENGINES[_first]["engine"]
+    async_session_factory = _ENGINES[_first]["factory"]
+    standby_engine = None
+    standby_session_factory = None
 else:
-    engine = _create_engine(None, None, pool=True)
-
-async_session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-standby_session_factory = (
-    async_sessionmaker(standby_engine, class_=AsyncSession, expire_on_commit=False)
-    if standby_engine is not None
-    else None
-)
+    engine = _create_engine(None, None, None, pool=True)
+    async_session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    standby_engine = None
+    standby_session_factory = None
 
 
 class Base(DeclarativeBase):
@@ -120,9 +141,11 @@ class Base(DeclarativeBase):
 
 
 def _endpoint_name(active_engine) -> str | None:
-    if not _REGIONAL:
+    if not _DIRECTORY_MODE:
         return None
-    host = active_engine.url.host
+    host = getattr(active_engine.url, "host", None)
+    if host is None:
+        return None
     try:
         return db_regional.endpoint_of(host)
     except db_regional.UnknownEndpoint:  # pragma: no cover - defensive
@@ -130,27 +153,29 @@ def _endpoint_name(active_engine) -> str | None:
 
 
 def session_factory_for(endpoint: str | None = None):
-    """Return the session factory pinned to `endpoint` (None = region default)."""
-    if not _REGIONAL:
+    """Return the session factory pinned to `endpoint` (None = highest priority)."""
+    if not _DIRECTORY_MODE:
         return async_session_factory
-    endpoint = endpoint or db_regional.health.order(settings.mysql_region)[0]
-    if endpoint == _STANDBY_ENDPOINT and standby_session_factory is not None:
-        return standby_session_factory
-    return async_session_factory
+    _sync_engines()
+    name = endpoint or db_regional.health.order(settings.mysql_region)[0]
+    entry = _ENGINES.get(name)
+    if entry is None:
+        raise RuntimeError(f"endpoint {name!r} is not in the database directory")
+    return entry["factory"]
 
 
 async def open_session():
-    """Open an AsyncSession on the first reachable endpoint of this region.
+    """Open an AsyncSession on the first reachable endpoint of the directory.
 
     A transport failure before the session is handed out is the only reason to
-    try the standby. Callers own the session and must not retry a failed
-    transaction on the other endpoint.
+    try the next endpoint. Callers own the session and must not retry a failed
+    transaction on another endpoint.
     """
-    if not _REGIONAL:
+    if not _DIRECTORY_MODE:
         return async_session_factory()
     last_error: Exception | None = None
-    for endpoint in db_regional.health.order(settings.mysql_region):
-        factory = session_factory_for(endpoint)
+    for name in db_regional.health.order(settings.mysql_region):
+        factory = session_factory_for(name)
         session = factory()
         try:
             await session.connection()
@@ -159,11 +184,11 @@ async def open_session():
             await session.close()
             if not db_regional._connectivity_error(exc):
                 raise
-            db_regional.health.observe(endpoint, False)
+            db_regional.health.observe(name, False)
             last_error = exc
-            logger.warning("MySQL endpoint %s unreachable, trying standby", endpoint)
+            logger.warning("MySQL endpoint %s unreachable, trying next", name)
             continue
-        db_regional.health.observe(endpoint, True)
+        db_regional.health.observe(name, True)
         return session
     raise last_error or RuntimeError("No reachable MySQL endpoint")
 

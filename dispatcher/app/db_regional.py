@@ -1,16 +1,24 @@
-"""Regional dual-endpoint selection for the wuzhu_dispatch native MySQL driver.
+"""Endpoint selection for the wuzhu_dispatch native MySQL driver.
 
-The dispatcher keeps using SQLAlchemy + asyncmy (no SQL-manager client objects are
-injected into the async engine). This module only decides *which* physical MySQL
-host a connection may use, never how a transaction is executed:
+The dispatcher keeps using SQLAlchemy + asyncmy (no SQL-manager client objects
+are injected into the async engine). This module only decides *which* physical
+MySQL host a connection may use, never how a transaction is executed:
 
-  * region "hk" (wuzhuCloud): HK first, US (SVRSt) as standby. "us" reverses it.
+  * **Order comes from the directory**: ``proxies.db_endpoints`` ordered by
+    ``priority``, published to ``/var/lib/db-endpoints/endpoints.json`` and read
+    through ``/opt/db-endpoints/db_endpoints.py``. Editing one row now reorders
+    every consumer instead of editing host sets in every service.
   * Every new session is pinned to one endpoint for its whole transaction and
-    gets `auto_increment_increment=2` plus the endpoint's physical parity
-    (HK odd = 1, US even = 2), so both writers can coexist on one logical table.
-  * Only transport-level connection failures trigger a switch to the other
+    gets ``auto_increment_increment=2`` plus that endpoint's parity, derived
+    from its priority rank (rank 1 -> offset 1, rank 2 -> offset 2). This
+    reproduces the historical HK-odd / SVRSt-even split without hardcoding it.
+  * Only transport-level connection failures trigger a switch to the next
     endpoint. SQL/transaction errors are never retried on another host, because
     an unknown commit must not be replayed.
+
+``MYSQL_REGION`` survives only as a *fallback hint* for the case where the
+directory has never been written; when the directory is readable its priority
+is authoritative, which is what "选库由库里的字段决定" means.
 
 Endpoints are named, never credential-bearing; credentials keep coming from the
 existing environment (MYSQL_USER / MYSQL_PASSWORD).
@@ -19,49 +27,90 @@ from __future__ import annotations
 
 import logging
 import errno
+import os
 import socket
+import sys
 import threading
 import time
 
 logger = logging.getLogger(__name__)
 
-# Endpoint identity is fixed: HK is the historical primary, US/SVRSt the standby.
-HK_HOSTS = frozenset({"223.254.145.145", "mysql.31411414.xyz"})
-US_HOSTS = frozenset({"100.107.56.36", "svrst.taila1c299.ts.net"})
-
-# Physical parity of each endpoint. HK must emit odd ids, SVRSt even ids.
-PHYSICAL_OFFSET = {"hk": 1, "us": 2}
 AUTO_INCREMENT_INCREMENT = 2
+DIRECTORY_PATH = os.environ.get("DB_ENDPOINTS_PATH", "/opt/db-endpoints")
+
+# Used only while the directory has never been written. Mirrors the live table
+# so a cold start cannot dial the retired 223.254.145.145 instance.
+BOOTSTRAP = (
+    {"name": "wuzhucloud-hk", "host": "100.105.186.31", "port": 3306, "priority": 10, "id": 1},
+    {"name": "svrst", "host": "100.107.56.36", "port": 3306, "priority": 20, "id": 3},
+)
 
 
 class UnknownEndpoint(ValueError):
-    """The configured host is neither the HK nor the US physical endpoint."""
+    """The configured host is not a directory endpoint."""
+
+
+def _directory():
+    if DIRECTORY_PATH not in sys.path:
+        sys.path.insert(0, DIRECTORY_PATH)
+    try:
+        import db_endpoints  # noqa: PLC0415 - optional dependency by design
+        return db_endpoints
+    except Exception as exc:  # noqa: BLE001 - degrade, never break the API
+        logger.warning("endpoint directory unavailable (%s); using bootstrap order",
+                       type(exc).__name__)
+        return None
+
+
+_DIRECTORY = _directory()
+
+
+def endpoints() -> list[dict]:
+    """Active endpoints in priority order, each with its 1-based offset."""
+    rows = _DIRECTORY.ordered() if _DIRECTORY else [dict(item) for item in BOOTSTRAP]
+    return [{"name": row["name"], "host": row["host"], "port": int(row["port"]),
+             "priority": row["priority"], "offset": rank + 1}
+            for rank, row in enumerate(rows)]
 
 
 def endpoint_of(host: str) -> str:
-    host = (host or "").strip().rstrip(".").lower()
-    if host in HK_HOSTS:
-        return "hk"
-    if host in US_HOSTS:
-        return "us"
+    """Directory name of a configured host. Raises for unknown physical hosts."""
+    probe = (_DIRECTORY.canonical_host(host) if _DIRECTORY
+             else (host or "").strip().rstrip(".").lower())
+    for row in endpoints():
+        if row["host"] == probe:
+            return row["name"]
     raise UnknownEndpoint(f"Unknown physical database endpoint: {host!r}")
 
 
-def endpoint_order(region: str | None) -> tuple[str, ...]:
-    return ("us", "hk") if (region or "hk").strip().lower() == "us" else ("hk", "us")
+def endpoint_order(region: str | None = None) -> tuple[str, ...]:
+    """Endpoints in the order they must be tried.
+
+    The directory priority is authoritative. ``region`` only reorders the
+    built-in bootstrap list, i.e. before the first successful refresh.
+    """
+    rows = endpoints()
+    if _DIRECTORY is None and (region or "hk").strip().lower() == "us":
+        return tuple(row["name"] for row in reversed(rows))
+    return tuple(row["name"] for row in rows)
 
 
 def host_for(endpoint: str, known: dict[str, str]) -> str:
     return known[endpoint]
 
 
+def offset_for(endpoint: str) -> int:
+    for row in endpoints():
+        if row["name"] == endpoint:
+            return row["offset"]
+    raise UnknownEndpoint(endpoint)
+
+
 def session_init_command(endpoint: str) -> str:
     """SESSION-level parity guard; never changes GLOBAL server variables."""
-    if endpoint not in PHYSICAL_OFFSET:
-        raise UnknownEndpoint(endpoint)
     return (
         "SET SESSION auto_increment_increment=%d, auto_increment_offset=%d, time_zone='+08:00'"
-        % (AUTO_INCREMENT_INCREMENT, PHYSICAL_OFFSET[endpoint])
+        % (AUTO_INCREMENT_INCREMENT, offset_for(endpoint))
     )
 
 
@@ -78,7 +127,8 @@ def _connectivity_error(exc: BaseException) -> bool:
             return True
         args = getattr(exc, 'args', ())
         code = getattr(exc, 'errno', None)
-        if code is None and args and isinstance(args[0], int): code = args[0]
+        if code is None and args and isinstance(args[0], int):
+            code = args[0]
         if code is not None:
             return code in {2002, 2003, 2005, 2006, 2013, 2055}
         exc = getattr(exc, 'orig', None) or exc.__cause__ or exc.__context__
@@ -104,10 +154,19 @@ class EndpointHealth:
             else:
                 self._down_until[endpoint] = time.monotonic() + self.cooldown_seconds
 
-    def order(self, region: str | None) -> tuple[str, ...]:
+    def order(self, region: str | None = None) -> tuple[str, ...]:
         preferred = endpoint_order(region)
         alive = tuple(e for e in preferred if self.available(e))
         return alive or preferred
 
 
 health = EndpointHealth()
+
+
+def describe() -> dict:
+    """Diagnostics for health checks: the order in force and where it came from."""
+    return {
+        "order": [(row["name"], row["host"], row["port"], row["offset"]) for row in endpoints()],
+        "source": (_DIRECTORY.source() if _DIRECTORY else "bootstrap (directory not importable)"),
+        "stale": bool(_DIRECTORY.stale()) if _DIRECTORY else True,
+    }

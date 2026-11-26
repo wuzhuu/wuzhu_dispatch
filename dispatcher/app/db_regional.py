@@ -9,9 +9,9 @@ MySQL host a connection may use, never how a transaction is executed:
     through ``/opt/db-endpoints/db_endpoints.py``. Editing one row now reorders
     every consumer instead of editing host sets in every service.
   * Every new session is pinned to one endpoint for its whole transaction and
-    gets ``auto_increment_increment=2`` plus that endpoint's parity, derived
-    from its priority rank (rank 1 -> offset 1, rank 2 -> offset 2). This
-    reproduces the historical HK-odd / SVRSt-even split without hardcoding it.
+    gets ``auto_increment_increment`` = number of active peers, plus that
+    endpoint's caller-independent identity offset. Offsets never depend on who
+    is asking, so two hosts cannot hand the same offset to different databases.
   * Only transport-level connection failures trigger a switch to the next
     endpoint. SQL/transaction errors are never retried on another host, because
     an unknown commit must not be replayed.
@@ -35,7 +35,6 @@ import time
 
 logger = logging.getLogger(__name__)
 
-AUTO_INCREMENT_INCREMENT = 2
 DIRECTORY_PATH = os.environ.get("DB_ENDPOINTS_PATH", "/opt/db-endpoints")
 
 # Used only while the directory has never been written. Mirrors the live table
@@ -66,11 +65,26 @@ _DIRECTORY = _directory()
 
 
 def endpoints() -> list[dict]:
-    """Active endpoints in priority order, each with its 1-based offset."""
-    rows = _DIRECTORY.ordered() if _DIRECTORY else [dict(item) for item in BOOTSTRAP]
+    """Endpoints in the order *this host* should try them (nearest first).
+
+    ``offset`` is the endpoint's caller-independent identity rank, not its
+    position here — otherwise two hosts would hand the same offset to different
+    databases and their ids would collide.
+    """
+    if not _DIRECTORY:
+        return [{"name": row["name"], "host": row["host"], "port": int(row["port"]),
+                 "priority": row["priority"], "offset": rank + 1,
+                 "distance_km": None, "local": False}
+                for rank, row in enumerate(BOOTSTRAP)]
     return [{"name": row["name"], "host": row["host"], "port": int(row["port"]),
-             "priority": row["priority"], "offset": rank + 1}
-            for rank, row in enumerate(rows)]
+             "priority": row["priority"], "offset": _DIRECTORY.offset_for(row["host"]),
+             "distance_km": row.get("distance_km"), "local": bool(row.get("local"))}
+            for row in _DIRECTORY.ordered()]
+
+
+def increment() -> int:
+    """``auto_increment_increment`` — one slot per active peer."""
+    return _DIRECTORY.increment() if _DIRECTORY else len(BOOTSTRAP)
 
 
 def endpoint_of(host: str) -> str:
@@ -107,10 +121,14 @@ def offset_for(endpoint: str) -> int:
 
 
 def session_init_command(endpoint: str) -> str:
-    """SESSION-level parity guard; never changes GLOBAL server variables."""
+    """SESSION-level parity guard; never changes GLOBAL server variables.
+
+    The increment is the number of active peers, so adding a third equal
+    database does not require editing this file.
+    """
     return (
         "SET SESSION auto_increment_increment=%d, auto_increment_offset=%d, time_zone='+08:00'"
-        % (AUTO_INCREMENT_INCREMENT, offset_for(endpoint))
+        % (increment(), offset_for(endpoint))
     )
 
 

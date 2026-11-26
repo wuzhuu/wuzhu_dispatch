@@ -51,11 +51,25 @@ _DIRECTORY = _directory()
 
 
 def endpoints(dataset: str | None = None) -> list[dict]:
-    rows = (_DIRECTORY.ordered(dataset) if _DIRECTORY
-            else [dict(item) for item in BOOTSTRAP])
+    """Endpoints in the order *this host* should try them (nearest first).
+
+    ``offset`` is the endpoint's caller-independent identity rank, so the same
+    database gets the same offset on every host.
+    """
+    if not _DIRECTORY:
+        return [{"name": row["name"], "host": row["host"], "port": int(row["port"]),
+                 "priority": row["priority"], "offset": rank + 1,
+                 "distance_km": None, "local": False}
+                for rank, row in enumerate(BOOTSTRAP)]
     return [{"name": row["name"], "host": row["host"], "port": int(row["port"]),
-             "priority": row["priority"], "offset": rank + 1}
-            for rank, row in enumerate(rows)]
+             "priority": row["priority"], "offset": _DIRECTORY.offset_for(row["host"]),
+             "distance_km": row.get("distance_km"), "local": bool(row.get("local"))}
+            for row in _DIRECTORY.ordered(dataset)]
+
+
+def increment() -> int:
+    """``auto_increment_increment`` — one slot per active peer."""
+    return _DIRECTORY.increment() if _DIRECTORY else len(BOOTSTRAP)
 
 
 def endpoint_of(host: str) -> str:
@@ -118,8 +132,9 @@ def connect():
                 write_timeout=30,
             )
             with conn.cursor() as cur:
-                cur.execute("SET SESSION auto_increment_increment=2, "
-                            "auto_increment_offset=%d, time_zone='+08:00'" % row["offset"])
+                cur.execute("SET SESSION auto_increment_increment=%d, "
+                            "auto_increment_offset=%d, time_zone='+08:00'"
+                            % (increment(), row["offset"]))
             conn.commit()
         except Exception as exc:
             if conn is not None:

@@ -74,7 +74,13 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         response = await call_next(request)
-        return add_security_headers(response)
+        response = add_security_headers(response)
+        # This service is accessed directly over HTTP on the Tailscale interface.
+        # HSTS on an HTTP response can make browsers upgrade the URL to HTTPS,
+        # even though this listener does not terminate TLS.
+        if request.url.scheme != "https" and "Strict-Transport-Security" in response.headers:
+            del response.headers["Strict-Transport-Security"]
+        return response
 
 
 def generate_csrf_token() -> str:

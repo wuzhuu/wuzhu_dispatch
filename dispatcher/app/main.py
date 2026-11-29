@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 
 from .config import settings, check_production_settings
-from .database import init_db
+from .database import close_db, database_health as check_database_health, init_db
 from .middleware.ratelimit import RateLimitMiddleware
 from .middleware.security import CSRFMiddleware, SecurityHeadersMiddleware
 from .routes import admin, auth, client, compute, dashboard
@@ -51,13 +51,16 @@ async def lifespan(app: FastAPI):
     logger.info("Database ready.")
 
     scheduler_task = asyncio.create_task(scheduler_loop())
-    yield
-    scheduler_task.cancel()
     try:
-        await scheduler_task
-    except asyncio.CancelledError:
-        pass
-    logger.info("Dispatcher shutdown.")
+        yield
+    finally:
+        scheduler_task.cancel()
+        try:
+            await scheduler_task
+        except asyncio.CancelledError:
+            pass
+        await close_db()
+        logger.info("Dispatcher shutdown.")
 
 
 def create_app() -> FastAPI:
@@ -115,6 +118,18 @@ def create_app() -> FastAPI:
     @app.get("/health")
     async def health():
         return {"status": "ok"}
+
+    @app.get("/health/db")
+    async def db_health():
+        """Expose a non-secret database and pool health snapshot."""
+        try:
+            return await check_database_health()
+        except Exception:
+            logger.exception("Database health check failed")
+            return JSONResponse(
+                status_code=503,
+                content={"status": "unavailable"},
+            )
 
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):

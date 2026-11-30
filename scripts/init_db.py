@@ -2,14 +2,15 @@
 """Initialize the database schema.
 
 Usage:
-    python scripts/init_db.py
+    python scripts/dispatch_run.py scripts/init_db.py
 
-Requires either:
-  - DATABASE_URL env var (e.g. sqlite+aiosqlite:///test.db)
-  - or MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, MYSQL_DATABASE env vars
+The dispatcher module is the only component that connects to the database, and
+it routes through the signed SQL-manager directory. There is no MYSQL_* or
+DATABASE_URL override in production: credentials come from the unit's
+LoadCredential file, host selection from the signed directory.
 
-This script uses the dispatcher module, which is the ONLY
-component that should connect to the database.
+Run it via scripts/dispatch_run.py, which assembles EnvironmentFile +
+SQL_MANAGER_CREDENTIAL_FILE (the unit env files are root-only 0600).
 """
 
 import asyncio
